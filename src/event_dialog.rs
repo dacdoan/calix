@@ -118,6 +118,40 @@ pub enum CreateTarget {
 }
 
 impl CreateTarget {
+    fn can_receive_from(&self, source: &RemoteEvent) -> bool {
+        match (self, source) {
+            (
+                Self::Google {
+                    token_key: target_key,
+                    ..
+                },
+                RemoteEvent::Google {
+                    token_key: source_key,
+                    ..
+                },
+            ) => target_key == source_key,
+            (
+                Self::Caldav {
+                    base_url: target_url,
+                    username: target_user,
+                    token_key: target_key,
+                    ..
+                },
+                RemoteEvent::Caldav {
+                    base_url: source_url,
+                    username: source_user,
+                    token_key: source_key,
+                    ..
+                },
+            ) => {
+                target_url == source_url
+                    && target_user == source_user
+                    && target_key == source_key
+            }
+            _ => false,
+        }
+    }
+
     pub fn calendar_id(&self) -> i64 {
         match self {
             Self::Local { calendar_id, .. }
@@ -180,6 +214,32 @@ impl CreateTarget {
                 }))
             }
             Self::Unavailable { error, .. } => Err(error.clone()),
+        }
+    }
+
+    fn delete_created(&self, created: &CreatedRemote) -> Result<(), String> {
+        match self {
+            Self::Google {
+                config,
+                token_key,
+                google_calendar_id,
+                ..
+            } if created.is_google => {
+                let token = google::oauth::get_access_token(config, token_key)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "Google account is not connected".to_string())?;
+                google::calendar_api::delete_event(&token, google_calendar_id, &created.remote_id)
+            }
+            Self::Caldav {
+                base_url,
+                username,
+                token_key,
+                ..
+            } if !created.is_google => {
+                let credentials = caldav_credentials(base_url, username, token_key)?;
+                caldav::delete_event(&credentials, &created.remote_id)
+            }
+            _ => Err("The created event does not belong to this calendar".to_string()),
         }
     }
 
@@ -542,17 +602,51 @@ pub(crate) fn build(
     // The calendar picker starts with just the default set (sidebar-visible
     // calendars) and expands via a trailing "Show all calendars…" item.
     // Hidden targets are ordered after visible ones so a dropdown index maps
-    // straight into `create_targets` whether or not the list is expanded.
-    let (visible_targets, hidden_targets): (Vec<_>, Vec<_>) = create_targets
+    // straight into the target list whether or not the list is expanded.
+    let (visible_choices, hidden_choices): (Vec<_>, Vec<_>) = create_targets
+        .into_iter()
+        .partition(|choice| choice.visible);
+    let ordered_choices: Vec<_> = visible_choices.into_iter().chain(hidden_choices).collect();
+    let create_targets: Vec<CreateTarget> = ordered_choices
+        .iter()
+        .map(|choice| choice.target.clone())
+        .collect();
+    let picker_choices: Vec<TargetChoice> = match (&editing, &remote_event) {
+        (Some(_event), Some(remote)) => ordered_choices
+            .iter()
+            .filter(|choice| choice.target.can_receive_from(remote))
+            .map(|choice| TargetChoice {
+                target: choice.target.clone(),
+                visible: choice.visible || choice.target.calendar_id() == _event.calendar_id,
+            })
+            .collect(),
+        (Some(event), None) if event.account_provider.is_none() => ordered_choices
+            .iter()
+            .filter(|choice| matches!(choice.target, CreateTarget::Local { .. }))
+            .map(|choice| TargetChoice {
+                target: choice.target.clone(),
+                visible: choice.visible || choice.target.calendar_id() == event.calendar_id,
+            })
+            .collect(),
+        (None, _) => ordered_choices
+            .iter()
+            .map(|choice| TargetChoice {
+                target: choice.target.clone(),
+                visible: choice.visible,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let (visible_targets, hidden_targets): (Vec<_>, Vec<_>) = picker_choices
         .into_iter()
         .partition(|choice| choice.visible);
     let visible_count = visible_targets.len();
-    let create_targets: Vec<CreateTarget> = visible_targets
+    let picker_targets: Vec<CreateTarget> = visible_targets
         .into_iter()
         .chain(hidden_targets)
         .map(|choice| choice.target)
         .collect();
-    let collapsible = visible_count > 0 && visible_count < create_targets.len();
+    let collapsible = visible_count > 0 && visible_count < picker_targets.len();
 
     let dialog = adw::Dialog::builder()
         .title(if editing.is_some() {
@@ -669,7 +763,7 @@ pub(crate) fn build(
         .as_ref()
         .map(|event| event.calendar_name.clone())
         .unwrap_or_else(|| "Local".to_string());
-    let target_names: Vec<String> = create_targets
+    let target_names: Vec<String> = picker_targets
         .iter()
         .map(|target| target.name().to_string())
         .collect();
@@ -683,7 +777,7 @@ pub(crate) fn build(
         target_names.iter().map(String::as_str).collect()
     };
     let calendar_selector = gtk::DropDown::from_strings(&initial_names);
-    let selected_target = create_targets
+    let selected_target = picker_targets
         .iter()
         .position(|target| {
             target.calendar_id() == editing.as_ref().map_or(2, |event| event.calendar_id)
@@ -713,9 +807,6 @@ pub(crate) fn build(
             let names: Vec<&str> = all_names.iter().map(String::as_str).collect();
             selector.set_model(Some(&gtk::StringList::new(&names)));
             selector.set_selected(last_pick.get());
-            // Reopen the popup so the full list is immediately in front of
-            // the user instead of needing a second click.
-            selector.activate();
         });
     }
 
@@ -766,7 +857,7 @@ pub(crate) fn build(
         .subtitle(gtk::glib::markup_escape_text(&calendar_name))
         .build();
     calendar_row.set_subtitle_lines(1);
-    if editing.is_none() {
+    if editing.is_none() || !picker_targets.is_empty() {
         calendar_row.add_suffix(&calendar_selector);
         calendar_row.set_activatable_widget(Some(&calendar_selector));
     }
@@ -1020,6 +1111,8 @@ pub(crate) fn build(
         #[strong]
         remote_event,
         #[strong]
+        picker_targets,
+        #[strong]
         create_targets,
         #[strong]
         calendar_selector,
@@ -1148,6 +1241,90 @@ pub(crate) fn build(
                 );
                 return;
             };
+
+            if let Some(target) = picker_targets
+                .get(calendar_selector.selected() as usize)
+                .filter(|target| target.calendar_id() != event.calendar_id)
+                .cloned()
+            {
+                if event.instance_of.is_some()
+                    || (event.recurrence.is_some() && draft.recurrence.is_none())
+                {
+                    error_label.set_label(
+                        "Move a repeating series, not one occurrence, and keep its repeat rule",
+                    );
+                    return;
+                }
+                if remote_event
+                    .as_ref()
+                    .is_some_and(RemoteEvent::is_series_instance)
+                {
+                    error_label.set_label(
+                        "Changing the calendar of a repeating occurrence isn't supported",
+                    );
+                    return;
+                }
+                match remote_event.clone() {
+                    Some(source) => {
+                        save_button.set_sensitive(false);
+                        move_synced_event_async(
+                            store.clone(),
+                            source,
+                            target,
+                            event.clone(),
+                            draft,
+                            on_change.clone(),
+                            clone!(
+                                #[strong]
+                                dialog,
+                                #[strong]
+                                on_saved,
+                                #[strong]
+                                save_button,
+                                #[weak]
+                                error_label,
+                                move |outcome| match outcome {
+                                    Ok(()) => {
+                                        on_saved(Saved::Cached);
+                                        dialog.close();
+                                    }
+                                    Err((message, retryable)) => {
+                                        error_label.set_label(&message);
+                                        save_button.set_sensitive(retryable);
+                                    }
+                                }
+                            ),
+                        );
+                    }
+                    None => {
+                        let before = event.draft();
+                        match store.move_event(
+                            event.id,
+                            target.calendar_id(),
+                            &draft,
+                            None,
+                            None,
+                        ) {
+                            Ok(()) => {
+                                on_change(undo::Record::Event(undo::Change::moved(
+                                    event.calendar_id,
+                                    target.calendar_id(),
+                                    event.id,
+                                    before,
+                                    draft,
+                                )));
+                                on_saved(Saved::Cached);
+                                dialog.close();
+                            }
+                            Err(error) => {
+                                error_label
+                                    .set_label(&format!("Couldn't move event: {error}"))
+                            }
+                        }
+                    }
+                }
+                return;
+            }
 
             if let Some(remote_event) = remote_event.clone() {
                 save_button.set_sensitive(false);
@@ -1848,6 +2025,92 @@ pub(crate) fn create_event_async(
     });
 }
 
+pub(crate) fn move_synced_event_async(
+    store: Rc<Store>,
+    source: RemoteEvent,
+    target: CreateTarget,
+    event: Event,
+    draft: EventDraft,
+    on_change: Rc<dyn Fn(undo::Record)>,
+    on_done: impl Fn(Result<(), (String, bool)>) + 'static,
+) {
+    if !target.can_receive_from(&source) {
+        on_done(Err((
+            "Events can only be moved between calendars on the same account".to_string(),
+            false,
+        )));
+        return;
+    }
+    if let RemoteEvent::Unavailable(error) = &source {
+        on_done(Err((error.clone(), true)));
+        return;
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let remote_target = target.clone();
+    let remote_draft = draft.clone();
+    std::thread::spawn(move || {
+        let result = match remote_target.create(&remote_draft) {
+            Err(error) => Err((error, true)),
+            Ok(None) => Err(("The destination calendar is not synced".to_string(), false)),
+            Ok(Some(created)) => match source.delete() {
+                Ok(()) => Ok(created),
+                Err(error) => match remote_target.delete_created(&created) {
+                    Ok(()) => Err((format!("Couldn't remove the source event: {error}"), true)),
+                    Err(rollback) => Err((
+                        format!(
+                            "Couldn't remove the source event: {error}. The copy also couldn't be removed: {rollback}"
+                        ),
+                        false,
+                    )),
+                },
+            },
+        };
+        let _ = tx.send(result);
+    });
+
+    glib::timeout_add_local(Duration::from_millis(100), move || match rx.try_recv() {
+        Ok(Ok(created)) => {
+            let google_event_id = created.is_google.then_some(created.remote_id.as_str());
+            let icloud_event_id = (!created.is_google).then_some(created.remote_id.as_str());
+            match store.move_event(
+                event.id,
+                target.calendar_id(),
+                &draft,
+                google_event_id,
+                icloud_event_id,
+            ) {
+                Ok(()) => {
+                    on_change(undo::Record::Event(undo::Change::moved(
+                        event.calendar_id,
+                        target.calendar_id(),
+                        event.id,
+                        event.draft(),
+                        draft.clone(),
+                    )));
+                    on_done(Ok(()));
+                }
+                Err(error) => on_done(Err((
+                    format!(
+                        "Event moved on the server, but the local cache could not be updated: {error}"
+                    ),
+                    false,
+                ))),
+            }
+            glib::ControlFlow::Break
+        }
+        Ok(Err(error)) => {
+            on_done(Err(error));
+            glib::ControlFlow::Break
+        }
+        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            on_done(Err(("Event move stopped unexpectedly".to_string(), true)));
+            glib::ControlFlow::Break
+        }
+    });
+}
+
 /// The message to show for a failed save, and whether Save may be pressed
 /// again.
 ///
@@ -2037,5 +2300,71 @@ mod tests {
     #[test]
     fn malformed_invitee_addresses_are_rejected() {
         assert!(parse_invitees("not-an-address").is_err());
+    }
+
+    #[test]
+    fn synced_events_can_move_only_within_their_provider_account() {
+        let source = RemoteEvent::Google {
+            config: crate::config::GoogleConfig {
+                client_id: String::new(),
+                client_secret: String::new(),
+            },
+            token_key: "account-a".into(),
+            calendar_id: "source".into(),
+            event_id: "event".into(),
+            series_id: None,
+        };
+        let same_account = CreateTarget::Google {
+            calendar_id: 2,
+            name: "Work".into(),
+            config: crate::config::GoogleConfig {
+                client_id: String::new(),
+                client_secret: String::new(),
+            },
+            token_key: "account-a".into(),
+            google_calendar_id: "work".into(),
+        };
+        let other_account = CreateTarget::Google {
+            calendar_id: 3,
+            name: "Personal".into(),
+            config: crate::config::GoogleConfig {
+                client_id: String::new(),
+                client_secret: String::new(),
+            },
+            token_key: "account-b".into(),
+            google_calendar_id: "personal".into(),
+        };
+
+        assert!(same_account.can_receive_from(&source));
+        assert!(!other_account.can_receive_from(&source));
+    }
+
+    #[test]
+    fn caldav_events_can_move_only_within_their_server_account() {
+        let source = RemoteEvent::Caldav {
+            base_url: "https://caldav.example/".into(),
+            username: "user".into(),
+            token_key: "account-a".into(),
+            event_href: "/calendar/source.ics".into(),
+        };
+        let same_account = CreateTarget::Caldav {
+            calendar_id: 2,
+            name: "Work".into(),
+            base_url: "https://caldav.example/".into(),
+            username: "user".into(),
+            token_key: "account-a".into(),
+            calendar_href: "/calendar/work".into(),
+        };
+        let other_account = CreateTarget::Caldav {
+            calendar_id: 3,
+            name: "Personal".into(),
+            base_url: "https://caldav.example/".into(),
+            username: "other".into(),
+            token_key: "account-b".into(),
+            calendar_href: "/calendar/personal".into(),
+        };
+
+        assert!(same_account.can_receive_from(&source));
+        assert!(!other_account.can_receive_from(&source));
     }
 }

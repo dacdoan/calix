@@ -996,6 +996,43 @@ impl Store {
         self.atomic(|| self.update_event_rows(id, draft))
     }
 
+    /// Moves an event row to another calendar and refreshes its provider
+    /// identity in the same transaction as the event fields.
+    pub fn move_event(
+        &self,
+        id: i64,
+        calendar_id: i64,
+        draft: &EventDraft,
+        google_event_id: Option<&str>,
+        icloud_event_id: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.atomic(|| {
+            let previous = self.event_by_id(id)?;
+            self.update_event_rows(id, draft)?;
+            self.conn.execute(
+                "UPDATE events SET calendar_id = ?1, google_event_id = ?2,
+                 icloud_event_id = ?3, google_series_id = NULL,
+                 attendees = ?4 WHERE id = ?5",
+                params![
+                    calendar_id,
+                    google_event_id,
+                    icloud_event_id,
+                    attendees_to_json(&draft.attendees),
+                    id
+                ],
+            )?;
+            if previous.is_some_and(|event| event.recurrence.is_some())
+                || draft.recurrence.is_some()
+            {
+                self.conn.execute(
+                    "UPDATE events SET calendar_id = ?1 WHERE series_event_id = ?2",
+                    params![calendar_id, id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     fn update_event_rows(&self, id: i64, draft: &EventDraft) -> rusqlite::Result<()> {
         let previous = self.event_by_id(id)?;
         self.conn.execute(
@@ -2054,6 +2091,38 @@ mod tests {
             original_start: None,
             cancelled: false,
         }
+    }
+
+    #[test]
+    fn moving_an_event_updates_its_calendar_and_fields_together() {
+        let store = Store::open_in_memory().unwrap();
+        let source_calendar = store.default_calendar_id();
+        store
+            .conn
+            .execute(
+                "INSERT INTO calendars (name, color, account_id) VALUES ('Other', '#123456', NULL)",
+                [],
+            )
+            .unwrap();
+        let target_calendar = store.conn.last_insert_rowid();
+        let start = Local
+            .with_ymd_and_hms(2026, 8, 24, 9, 0, 0)
+            .single()
+            .unwrap();
+        let original = draft("Original", start, start + Duration::hours(1));
+        let id = store.create_event(source_calendar, &original).unwrap();
+        let mut edited = original;
+        edited.title = "Moved".into();
+
+        store
+            .move_event(id, target_calendar, &edited, None, None)
+            .unwrap();
+
+        let moved = store.event_by_id(id).unwrap().unwrap();
+        assert_eq!(moved.calendar_id, target_calendar);
+        assert_eq!(moved.title, "Moved");
+        assert_eq!(moved.google_event_id, None);
+        assert_eq!(moved.icloud_event_id, None);
     }
 
     #[test]

@@ -29,6 +29,9 @@ pub struct Change {
     /// Which calendar the row belongs to. Needed to put a deleted row back,
     /// since the row itself is gone by then.
     pub calendar_id: i64,
+    /// Calendar after an in-place move. `None` for every change that stays on
+    /// its original calendar.
+    pub after_calendar_id: Option<i64>,
     /// The row's id while it exists — `None` once it has been deleted. A row
     /// that comes back comes back with a new id, so this is updated as undo
     /// and redo move it; see [`History::commit_undo`].
@@ -51,6 +54,7 @@ impl Change {
     pub fn created(calendar_id: i64, id: i64, draft: EventDraft) -> Self {
         Self {
             calendar_id,
+            after_calendar_id: None,
             id: Some(id),
             formerly: None,
             before: None,
@@ -63,6 +67,7 @@ impl Change {
     pub fn edited(calendar_id: i64, id: i64, before: EventDraft, after: EventDraft) -> Self {
         Self {
             calendar_id,
+            after_calendar_id: None,
             id: Some(id),
             formerly: None,
             before: Some(before),
@@ -75,6 +80,7 @@ impl Change {
     pub fn deleted(calendar_id: i64, draft: EventDraft) -> Self {
         Self {
             calendar_id,
+            after_calendar_id: None,
             id: None,
             formerly: None,
             before: Some(draft),
@@ -91,6 +97,19 @@ impl Change {
         self
     }
 
+    /// An event edited and moved to another calendar in one save.
+    pub fn moved(
+        calendar_id: i64,
+        after_calendar_id: i64,
+        id: i64,
+        before: EventDraft,
+        after: EventDraft,
+    ) -> Self {
+        let mut change = Self::edited(calendar_id, id, before, after);
+        change.after_calendar_id = Some(after_calendar_id);
+        change
+    }
+
     /// The exception rows to put back with a deleted local series.
     pub fn with_overrides(mut self, overrides: Vec<EventDraft>) -> Self {
         self.overrides = overrides;
@@ -100,12 +119,22 @@ impl Change {
     /// The write that takes the row back to how it was before this change,
     /// given what the row holds now.
     pub fn undo(&self, current: Option<&EventDraft>) -> Result<Write, Stale> {
-        self.step(self.after.as_ref(), self.before.as_ref(), current)
+        self.step(
+            self.after.as_ref(),
+            self.before.as_ref(),
+            current,
+            self.calendar_id,
+        )
     }
 
     /// The write that applies this change again, given what the row holds now.
     pub fn redo(&self, current: Option<&EventDraft>) -> Result<Write, Stale> {
-        self.step(self.before.as_ref(), self.after.as_ref(), current)
+        self.step(
+            self.before.as_ref(),
+            self.after.as_ref(),
+            current,
+            self.after_calendar_id.unwrap_or(self.calendar_id),
+        )
     }
 
     /// One step in either direction: `expected` is what this change left the
@@ -115,6 +144,7 @@ impl Change {
         expected: Option<&EventDraft>,
         target: Option<&EventDraft>,
         current: Option<&EventDraft>,
+        target_calendar_id: i64,
     ) -> Result<Write, Stale> {
         // The row must still hold exactly what this change left there. Anything
         // else means someone — another edit, or a sync — has been through since,
@@ -126,6 +156,15 @@ impl Change {
             _ => return Err(Stale::ChangedSince),
         }
         match (target, self.id) {
+            (Some(draft), Some(id)) if target_calendar_id != self.calendar_id
+                || self.after_calendar_id.is_some() =>
+            {
+                Ok(Write::Move {
+                    id,
+                    calendar_id: target_calendar_id,
+                    draft: draft.clone(),
+                })
+            }
             (Some(draft), Some(id)) => Ok(Write::Update {
                 id,
                 draft: draft.clone(),
@@ -180,6 +219,12 @@ pub enum Write {
         id: i64,
         draft: EventDraft,
     },
+    /// Rewrite an event and change its calendar in one step.
+    Move {
+        id: i64,
+        calendar_id: i64,
+        draft: EventDraft,
+    },
     Delete {
         id: i64,
     },
@@ -218,6 +263,13 @@ pub fn apply(store: &Store, write: &Write) -> rusqlite::Result<Option<i64>> {
             Ok(Some(id))
         }
         Write::Update { id, draft } => store.update_event(*id, draft).map(|()| Some(*id)),
+        Write::Move {
+            id,
+            calendar_id,
+            draft,
+        } => store
+            .move_event(*id, *calendar_id, draft, None, None)
+            .map(|()| Some(*id)),
         Write::Delete { id } => store.delete_event(*id).map(|()| None),
     }
 }
@@ -1052,6 +1104,30 @@ mod tests {
             Ok(Write::Update {
                 id: 7,
                 draft: draft("Standup", 9)
+            })
+        );
+    }
+
+    #[test]
+    fn undoing_and_redoing_an_event_move_restores_its_calendar() {
+        let before = draft("Standup", 9);
+        let after = draft("Standup", 11);
+        let change = Change::moved(4, 9, 7, before.clone(), after.clone());
+
+        assert_eq!(
+            change.undo(Some(&after)),
+            Ok(Write::Move {
+                id: 7,
+                calendar_id: 4,
+                draft: before,
+            })
+        );
+        assert_eq!(
+            change.redo(Some(&draft("Standup", 9))),
+            Ok(Write::Move {
+                id: 7,
+                calendar_id: 9,
+                draft: after,
             })
         );
     }

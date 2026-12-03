@@ -836,6 +836,20 @@ impl Ui {
         let current = change
             .id
             .and_then(|id| self.store.event_by_id(id).ok().flatten());
+        if change.after_calendar_id.is_some() {
+            let expected_calendar = match step {
+                HistoryStep::Undo => change.after_calendar_id.unwrap_or(change.calendar_id),
+                HistoryStep::Redo => change.calendar_id,
+            };
+            if current
+                .as_ref()
+                .is_some_and(|event| event.calendar_id != expected_calendar)
+            {
+                self.discard(step);
+                self.toast(step.changed_since());
+                return;
+            }
+        }
         let current_draft = current.as_ref().map(store::Event::draft);
         let write = match step {
             HistoryStep::Undo => change.undo(current_draft.as_ref()),
@@ -846,6 +860,19 @@ impl Ui {
             self.toast(step.changed_since());
             return;
         };
+        if let (
+            undo::Write::Move {
+                calendar_id,
+                draft,
+                ..
+            },
+            Some(event),
+        ) = (&write, current.as_ref())
+            && let Some(remote) = remote_event_handler(self, event)
+        {
+            self.move_history_remotely(step, remote, *calendar_id, draft.clone(), event.clone());
+            return;
+        }
         if undo::needs_a_remote_create(&write, self.calendar_is_local(change.calendar_id)) {
             if let undo::Write::Insert {
                 calendar_id, draft, ..
@@ -856,6 +883,58 @@ impl Ui {
             return;
         }
         self.apply_history_write(step, write, current);
+    }
+
+    fn move_history_remotely(
+        self: &Rc<Self>,
+        step: HistoryStep,
+        source: event_dialog::RemoteEvent,
+        calendar_id: i64,
+        draft: EventDraft,
+        event: Event,
+    ) {
+        let Some(choice) = create_targets(self)
+            .into_iter()
+            .find(|choice| choice.target.calendar_id() == calendar_id)
+        else {
+            self.toast("That event's calendar is no longer available");
+            return;
+        };
+        if let event_dialog::CreateTarget::Unavailable { error, .. } = &choice.target {
+            self.toast(error);
+            return;
+        }
+        self.history_busy.set(true);
+        let ui = self.clone();
+        event_dialog::move_synced_event_async(
+            self.store.clone(),
+            source,
+            choice.target,
+            event.clone(),
+            draft,
+            Rc::new(|_| {}),
+            move |outcome| {
+                ui.history_busy.set(false);
+                match outcome {
+                    Ok(()) => {
+                        let mut history = ui.history.borrow_mut();
+                        match step {
+                            HistoryStep::Undo => history.commit_undo(Some(event.id)),
+                            HistoryStep::Redo => history.commit_redo(Some(event.id)),
+                        }
+                        drop(history);
+                        ui.reset_keeping_scroll();
+                    }
+                    Err((message, retryable)) => {
+                        if !retryable {
+                            ui.discard(step);
+                            ui.request_background_sync();
+                        }
+                        ui.toast(&message);
+                    }
+                }
+            },
+        );
     }
 
     /// Reverses a whole-series change on the provider, then lets a sync put the
@@ -1029,6 +1108,7 @@ impl Ui {
             // Refused before we got here — restoring onto a provider would
             // need a remote create.
             undo::Write::Insert { .. } => return,
+            undo::Write::Move { .. } => return,
         };
         self.history_busy.set(true);
         let (tx, rx) = mpsc::channel();
@@ -1823,7 +1903,7 @@ impl Ui {
                 event_dialog::open(
                     &ui.carousel,
                     ui.store.clone(),
-                    Vec::new(),
+                    create_targets(&ui),
                     Some(event),
                     start,
                     None,
