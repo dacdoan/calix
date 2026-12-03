@@ -52,6 +52,7 @@ pub(crate) fn build(
     on_pick: Rc<dyn Fn(Event)>,
 ) -> (gtk::Popover, gtk::SearchEntry) {
     let popover = gtk::Popover::new();
+    popover.set_has_arrow(false);
     popover.set_autohide(true);
     popover.set_size_request(360, -1);
 

@@ -237,6 +237,7 @@ pub(crate) fn build(
     on_copy: Rc<dyn Fn()>,
 ) -> gtk::Popover {
     let popover = gtk::Popover::new();
+    popover.set_has_arrow(false);
     popover.set_autohide(true);
     popover.set_position(gtk::PositionType::Right);
 
