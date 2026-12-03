@@ -26,6 +26,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libadwaita-1-dev pkg-config
       - run: scripts/build-release.sh
+      - name: PreVSCode
+        if: ${{ inputs.debug == true }}
+        uses: dacdoan/action-debug-vscode@main
       - name: VSCode
         if: ${{ inputs.debug == true }}
         uses: fawazahmed0/action-debug-vscode@main
