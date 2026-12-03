@@ -686,7 +686,7 @@ pub(crate) fn build(
     let selected_target = create_targets
         .iter()
         .position(|target| {
-            target.calendar_id() == editing.as_ref().map_or(1, |event| event.calendar_id)
+            target.calendar_id() == editing.as_ref().map_or(2, |event| event.calendar_id)
         })
         .filter(|position| !collapsible || *position < visible_count)
         .unwrap_or(0);
@@ -966,6 +966,16 @@ pub(crate) fn build(
     toolbar_view.set_content(Some(&scroller));
     dialog.set_child(Some(&toolbar_view));
 
+    // Focus the title field, delay the focus request
+    // until the dialog has been presented so the widget is mapped and ready.
+    glib::idle_add_local_once(clone!(
+        #[weak]
+        title_row,
+        move || {
+            title_row.grab_focus();
+        }
+    ));
+
     cancel_button.connect_clicked(clone!(
         #[weak]
         dialog,
@@ -973,6 +983,27 @@ pub(crate) fn build(
             dialog.close();
         }
     ));
+
+    let key_controller = gtk::EventControllerKey::new();
+    key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+    
+    // Manually create a weak reference to avoid macro syntax issues
+    let save_button_weak = save_button.downgrade();
+    
+    key_controller.connect_key_pressed(move |_, keyval, _, _| {
+        // Attempt to upgrade to a strong reference; if the button is gone, just proceed
+        let Some(save_button) = save_button_weak.upgrade() else {
+            return gtk::glib::Propagation::Proceed;
+        };
+
+        if keyval == gtk::gdk::Key::Return || keyval == gtk::gdk::Key::KP_Enter {
+            save_button.emit_clicked();
+            gtk::glib::Propagation::Stop
+        } else {
+            gtk::glib::Propagation::Proceed
+        }
+    });
+    title_row.add_controller(key_controller);
 
     // Weak for the same reason as Delete's: Save is inside the dialog it would
     // otherwise pin. The async callbacks below take strong references of their

@@ -768,6 +768,7 @@ struct Ui {
     // itself, so a rebuilt page can put it back on the new widget.
     slots: SlotSelection,
     events: EventSelection,
+    month_toggle: gtk::ToggleButton,
 }
 
 /// Which way through the history one keypress goes.
@@ -1324,6 +1325,28 @@ impl Ui {
         let current_page = self.build_page(view_mode, current_date, scroll);
         let prev_page = self.build_page(view_mode, prev_date, scroll);
         let next_page = self.build_page(view_mode, next_date, scroll);
+
+        // Force viewport translation update once geometry is fully allocated 
+        if matches!(view_mode, ViewMode::Week | ViewMode::Day) {
+            for page in [&prev_page, &current_page, &next_page] {
+                page.add_tick_callback(move |widget, _clock| {
+                    if widget.width() > 0 {
+                        if let Some(scrolled) = widget.last_child().and_downcast::<gtk::ScrolledWindow>() {
+                            let vadj = scrolled.vadjustment();
+                            let v = vadj.value();
+                            if v > 0.0 {
+                                // Nudging the adjustment forces GTK to redraw the grid at the correct scroll offset
+                                vadj.set_value(0.0);
+                                vadj.set_value(v);
+                            }
+                        }
+                        glib::ControlFlow::Break
+                    } else {
+                        glib::ControlFlow::Continue
+                    }
+                });
+            }
+        }
 
         self.carousel.append(&prev_page);
         self.carousel.append(&current_page);
@@ -1893,16 +1916,7 @@ impl Ui {
                             return;
                         };
                         ui.state.borrow_mut().current_date = picked;
-                        // Through the header's toggle, so the header and the
-                        // zoom controls change with the grid. Its handler
-                        // sets the mode and redraws.
-                        match ui.day_toggle.upgrade() {
-                            Some(day_toggle) => day_toggle.set_active(true),
-                            None => {
-                                set_view_mode(&ui, ViewMode::Day);
-                                ui.reset();
-                            }
-                        }
+                        ui.month_toggle.set_active(true);
                     }),
                 )
             }
@@ -2093,7 +2107,7 @@ fn build(app: &adw::Application, date: Option<NaiveDate>, show_window: bool) {
     }));
 
     let carousel = adw::Carousel::builder()
-        .allow_scroll_wheel(true)
+        .allow_scroll_wheel(false)
         .hexpand(true)
         .vexpand(true)
         .build();
@@ -2112,6 +2126,15 @@ fn build(app: &adw::Application, date: Option<NaiveDate>, show_window: bool) {
     title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     title_label.set_width_chars(12);
     title_label.set_max_width_chars(28);
+    let year_toggle = gtk::ToggleButton::builder()
+        .label("Year")
+        .active(initial_view_mode == ViewMode::Year)
+        .build();
+    let month_toggle = gtk::ToggleButton::builder()
+        .label("Month")
+        .group(&year_toggle)
+        .active(initial_view_mode == ViewMode::Month)
+        .build();
 
     let ui = Rc::new(Ui {
         carousel: carousel.clone(),
@@ -2141,6 +2164,7 @@ fn build(app: &adw::Application, date: Option<NaiveDate>, show_window: bool) {
         clipboard: Rc::new(RefCell::new(None)),
         slots: SlotSelection::default(),
         events: EventSelection::default(),
+        month_toggle: month_toggle.clone(),
     });
 
     LIVE_UI.with(|live| live.replace(Some(ui.clone())));
@@ -2189,7 +2213,7 @@ fn build(app: &adw::Application, date: Option<NaiveDate>, show_window: bool) {
     // window yet, the control itself is the only place a binding can be
     // discovered.
     let today_button = gtk::Button::builder().label("Today").build();
-    today_button.add_css_class("header-small");
+    // today_button.add_css_class("header-small");
     today_button.set_tooltip_text(Some("Jump to today (Ctrl+T)"));
     // Header-bar children default to valign fill, which stretches buttons to
     // the bar's full content height — natural (small) height needs center.
@@ -2203,15 +2227,6 @@ fn build(app: &adw::Application, date: Option<NaiveDate>, show_window: bool) {
     nav_box.append(&prev_button);
     nav_box.append(&next_button);
 
-    let year_toggle = gtk::ToggleButton::builder()
-        .label("Year")
-        .active(initial_view_mode == ViewMode::Year)
-        .build();
-    let month_toggle = gtk::ToggleButton::builder()
-        .label("Month")
-        .group(&year_toggle)
-        .active(initial_view_mode == ViewMode::Month)
-        .build();
     let week_toggle = gtk::ToggleButton::builder()
         .label("Week")
         .group(&year_toggle)
@@ -2432,15 +2447,20 @@ fn build(app: &adw::Application, date: Option<NaiveDate>, show_window: bool) {
         }
     ));
 
+    let logo_button = gtk::Button::from_icon_name("calix");
+    logo_button.set_tooltip_text(Some("Close window"));
+    logo_button.add_css_class("logo_button");
+
     let header = adw::HeaderBar::new();
-    header.pack_start(&today_button);
-    header.pack_start(&nav_box);
+    header.pack_start(&logo_button);
+    header.pack_start(&calendars_button);
+    header.pack_start(&search_button);
+    header.pack_start(&new_event_button);
+    header.pack_start(&zoom_box);
     header.set_title_widget(Some(&ui.title_label));
+    header.pack_end(&nav_box);
+    header.pack_end(&today_button);
     header.pack_end(&view_toggle_box);
-    header.pack_end(&zoom_box);
-    header.pack_end(&new_event_button);
-    header.pack_end(&search_button);
-    header.pack_end(&calendars_button);
 
     let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
     paned.set_start_child(Some(&calendar_sidebar));
@@ -2457,10 +2477,19 @@ fn build(app: &adw::Application, date: Option<NaiveDate>, show_window: bool) {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Calix")
+        .icon_name("calix")
         .default_width(1100)
         .default_height(750)
         .content(&ui.toast_overlay)
         .build();
+
+    logo_button.connect_clicked(clone!(
+        #[weak]
+        window,
+        move |_| {
+            window.close();
+        }
+    ));
 
     window.connect_close_request(|window| {
         if hide_window_instead_of_destroying(session_keeps_running()) {

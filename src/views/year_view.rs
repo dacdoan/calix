@@ -116,6 +116,9 @@ pub(crate) fn month_thumbnail(
         }
 
         let button = gtk::Button::builder().css_classes(["flat"]).build();
+        if cell.date != today && matches!(cell.date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+            button.add_css_class("weekend");
+        }
         button.set_child(Some(&label));
         button.set_tooltip_text(Some(&crate::locale::notification_date(cell.date)));
         let date = cell.date;

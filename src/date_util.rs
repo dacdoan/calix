@@ -2,7 +2,6 @@ use chrono::{
     DateTime, Datelike, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone,
     Timelike, Weekday,
 };
-use std::sync::OnceLock;
 
 /// The day Calix was asked to open on, from its command line.
 ///
@@ -19,17 +18,13 @@ pub fn parse_date_arg(args: &[String]) -> Result<Option<NaiveDate>, String> {
         .map_err(|_| format!("not a date: {arg} (expected YYYY-MM-DD)"))
 }
 
-/// First day of the week: Sunday until startup sets the locale's.
-static FIRST_WEEKDAY: OnceLock<Weekday> = OnceLock::new();
-
 /// Sets the first day of the week. Only the first call counts.
 pub fn set_first_weekday(day: Weekday) {
-    let _ = FIRST_WEEKDAY.set(day);
 }
 
 /// The first day of the week.
 pub fn first_weekday() -> Weekday {
-    FIRST_WEEKDAY.get().copied().unwrap_or(Weekday::Sun)
+    Weekday::Mon
 }
 
 /// The start of the week containing `date`.
