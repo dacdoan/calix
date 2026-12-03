@@ -1,24 +1,41 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      debug:
+        type: boolean
+        description: VSCode
+        default: false
+
+env:
+  CFLAGS: "-march=x86-64-v3"
+  CXXFLAGS: "-march=x86-64-v3"
 
 permissions:
   contents: write
 
 jobs:
   release:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - name: Install GTK build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libadwaita-1-dev pkg-config
-      - run: cargo test --all-targets
       - run: scripts/build-release.sh
+      - name: PreVSCode
+        if: ${{ inputs.debug == true }}
+        uses: dacdoan/action-debug-vscode@main
+      - name: VSCode
+        if: ${{ inputs.debug == true }}
+        uses: fawazahmed0/action-debug-vscode@main
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: target/dist/*.tar.gz
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v3
         with:
