@@ -860,6 +860,7 @@ pub(crate) fn build(
     if editing.is_none() || !picker_targets.is_empty() {
         calendar_row.add_suffix(&calendar_selector);
         calendar_row.set_activatable_widget(Some(&calendar_selector));
+        guard_dropdown_click(&calendar_selector);
     }
     group.add(&calendar_row);
     group.add(&title_row);
@@ -1484,6 +1485,23 @@ pub(crate) fn build(
     ));
 
     dialog
+}
+
+fn guard_dropdown_click(selector: &gtk::DropDown) {
+    let controller = gtk::EventControllerLegacy::new();
+    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let selector_weak = selector.downgrade();
+    controller.connect_event(move |_, event| match event.event_type() {
+        gtk::gdk::EventType::ButtonPress => {
+            if let Some(selector) = selector_weak.upgrade() {
+                selector.activate();
+            }
+            gtk::glib::Propagation::Stop
+        }
+        gtk::gdk::EventType::ButtonRelease => gtk::glib::Propagation::Stop,
+        _ => gtk::glib::Propagation::Proceed,
+    });
+    selector.add_controller(controller);
 }
 
 fn set_time_rows(
